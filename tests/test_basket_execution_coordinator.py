@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 import pytest
@@ -298,4 +298,39 @@ def test_mismatched_order_and_unbound_authorization_fail_closed(tmp_path) -> Non
         coordinator.execute_next(Authorization(target_fingerprint="c" * 64))
     with pytest.raises(ReconciliationFailed, match="does not match"):
         coordinator.execute_next(Authorization())
+    lease.release()
+
+
+@pytest.mark.parametrize(
+    "status", [OrderStatus.REJECTED, OrderStatus.NEW, OrderStatus.CANCELED]
+)
+def test_contradictory_confirmation_cannot_advance_basket_or_bind_route(
+    tmp_path, status
+):
+    plan = BasketRebalancePlan(
+        reductions=(),
+        increases=(
+            _adjustment(BasketAdjustmentRole.INCREASE, "BTCUSDT", PositionSide.LONG),
+        ),
+    )
+    machine, lease = _machine(tmp_path, plan)
+    client = machine.snapshot.legs[0].client_order_id
+    order = _order(
+        client_id=client,
+        symbol="BTCUSDT",
+        side=OrderSide.BUY,
+        position_side=PositionSide.LONG,
+    )
+    gateway = Gateway([replace(order, status=status), order])
+    routes = _routes(tmp_path)
+    coordinator = BasketExecutionCoordinator(
+        state_machine=machine, execution_gateway=gateway, fill_route_sink=routes
+    )
+    with pytest.raises(ReconciliationFailed, match="contradictory"):
+        coordinator.execute_next(Authorization())
+    assert routes.route_for_order(order.order_id, symbol=order.symbol) is None
+    assert machine.snapshot.legs[0].state is BasketLegState.SUBMITTED
+    coordinator.reconcile_pending()
+    assert len(gateway.placed) == len(gateway.queries) == 1
+    assert machine.snapshot.legs[0].state is BasketLegState.FILLED
     lease.release()

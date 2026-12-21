@@ -124,3 +124,31 @@ def test_audit_failure_blocks_success():
             refresh=lambda _: None,
             audit=audit,
         ).confirm(before={KEY: Decimal(1)}, expected={KEY: Decimal(2)})
+
+
+@pytest.mark.parametrize("stage", ["owned", "positions", "refresh", "sleep", "audit"])
+@pytest.mark.parametrize("bad_time", [5.0, -1.0, float("nan"), float("inf")])
+def test_late_or_invalid_clock_never_confirms_or_starts_another_read(stage, bad_time):
+    now = [0.0]
+    calls = []
+
+    def step(name):
+        calls.append(name)
+        if name == stage:
+            now[0] = bad_time
+
+    def read_positions():
+        step("positions")
+        return positions(1 if stage in {"refresh", "sleep"} else 2)
+
+    verifier = FillConfirmation(
+        read_owned=lambda: step("owned") or {KEY: Decimal(2)},
+        read_positions=read_positions,
+        refresh=lambda _: step("refresh"),
+        audit=lambda _: step("audit"),
+        sleep=lambda _: step("sleep"),
+        monotonic=lambda: now[0],
+    )
+    with pytest.raises(ReconciliationFailed, match="clock|deadline"):
+        verifier.confirm(before={KEY: Decimal(1)}, expected={KEY: Decimal(2)})
+    assert calls[-1] == stage

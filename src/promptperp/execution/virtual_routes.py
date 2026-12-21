@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import Iterator
 
 from promptperp.domain import PositionSide
 
@@ -102,6 +104,7 @@ class VirtualFillRouteRegistry:
             role.value,
         )
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
                 SELECT strategy_id, run_id, symbol, position_side, role
@@ -129,34 +132,33 @@ class VirtualFillRouteRegistry:
         if not client_order_id or not exchange_order_id:
             raise ValueError("client and exchange order identities are required")
         with self._connect() as connection:
+            # Only an unbound route can acquire an exchange identity.
+            try:
+                changed = connection.execute(
+                    """
+                    UPDATE virtual_fill_routes SET exchange_order_id = ?
+                    WHERE client_order_id = ? AND exchange_order_id IS NULL
+                    """,
+                    (exchange_order_id, client_order_id),
+                ).rowcount
+            except sqlite3.IntegrityError as exc:
+                raise VirtualFillRouteError(
+                    "exchange order already belongs to another virtual owner"
+                ) from exc
+            if changed == 1:
+                return
             row = connection.execute(
-                """
-                SELECT exchange_order_id FROM virtual_fill_routes
-                WHERE client_order_id = ?
-                """,
+                "SELECT exchange_order_id FROM virtual_fill_routes WHERE client_order_id = ?",
                 (client_order_id,),
             ).fetchone()
             if row is None:
                 raise VirtualFillRouteError(
                     "exchange order confirmation has no prepared virtual owner"
                 )
-            current = row["exchange_order_id"]
-            if current is not None and str(current) != exchange_order_id:
+            if row["exchange_order_id"] != exchange_order_id:
                 raise VirtualFillRouteError(
                     "client order ID resolved to conflicting exchange orders"
                 )
-            try:
-                connection.execute(
-                    """
-                    UPDATE virtual_fill_routes SET exchange_order_id = ?
-                    WHERE client_order_id = ?
-                    """,
-                    (exchange_order_id, client_order_id),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise VirtualFillRouteError(
-                    "exchange order already belongs to another virtual owner"
-                ) from exc
 
     def route_for_order(
         self, exchange_order_id: str, *, symbol: str | None = None
@@ -215,8 +217,14 @@ class VirtualFillRouteRegistry:
             ).fetchall()
         return tuple(str(row[0]) for row in rows)
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, isolation_level=None, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
-        return connection
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with (
+            closing(
+                sqlite3.connect(self.path, isolation_level=None, timeout=10)
+            ) as connection,
+            connection,
+        ):
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout = 10000")
+            yield connection

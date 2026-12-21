@@ -33,14 +33,17 @@ class SQLitePlatformStore:
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, isolation_level=None, timeout=5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA synchronous = FULL")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA synchronous = FULL")
+            connection.execute("PRAGMA busy_timeout = 5000")
+            if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+                raise PlatformStateError("platform state requires SQLite foreign keys")
+            return connection
+        except BaseException:
             connection.close()
-            raise PlatformStateError("platform state requires SQLite foreign keys")
-        return connection
+            raise
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

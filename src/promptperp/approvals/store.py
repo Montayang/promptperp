@@ -6,11 +6,12 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from promptperp.strategy_spec import canonical_json
 
@@ -401,8 +402,14 @@ class ApprovalLedger:
             connection.commit()
         os.chmod(self.path, 0o600)
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=5, isolation_level=None)
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA synchronous=FULL")
-        return connection
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with (
+            closing(
+                sqlite3.connect(self.path, timeout=5, isolation_level=None)
+            ) as connection,
+            connection,
+        ):
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=FULL")
+            yield connection

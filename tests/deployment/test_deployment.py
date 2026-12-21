@@ -239,7 +239,17 @@ def test_full_offline_testnet_production_promotion_and_machine_state(tmp_path):
     artifact, manifest = make_release(tmp_path, "1")
     prepare_and_install(manager, artifact, manifest, tmp_path)
     offline = promote(manager, manifest, PromotionEnvironment.OFFLINE)
+    with pytest.raises(DeploymentError, match="same release in TESTNET"):
+        promote(manager, manifest, PromotionEnvironment.PRODUCTION)
     testnet = promote(manager, manifest, PromotionEnvironment.TESTNET)
+    with pytest.raises(DeploymentError, match="does not qualify"):
+        promote(
+            manager,
+            manifest,
+            PromotionEnvironment.PRODUCTION,
+            proof=evidence(manifest, production=False),
+        )
+    assert manager.state(PromotionEnvironment.PRODUCTION, required=False) is None
     production = promote(manager, manifest, PromotionEnvironment.PRODUCTION)
     assert offline.environment is PromotionEnvironment.OFFLINE
     assert testnet.environment is PromotionEnvironment.TESTNET

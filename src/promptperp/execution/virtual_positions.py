@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_DOWN, Decimal
@@ -262,10 +262,10 @@ class VirtualPositionStore:
             "mark_price": str(mark_price),
         }
         allocations: dict[tuple[str, str], Decimal] = {}
-        with self._transaction() as connection:
-            replay = self._claim_event(
-                connection, event_id, "FUNDING", payload, occurred_at
-            )
+        with self._funding_event(event_id, "FUNDING", payload, occurred_at) as (
+            connection,
+            replay,
+        ):
             if replay:
                 saved = connection.execute(
                     "SELECT strategy_id, run_id, amount FROM virtual_funding_allocations WHERE event_id=?",
@@ -273,12 +273,18 @@ class VirtualPositionStore:
                 ).fetchall()
                 if not saved:
                     raise VirtualPositionError("funding replay has no saved allocation")
-                return {
-                    (str(row["strategy_id"]), str(row["run_id"])): Decimal(
-                        row["amount"]
-                    )
-                    for row in saved
-                }
+                for row in saved:
+                    key = (str(row["strategy_id"]), str(row["run_id"]))
+                    share = Decimal(row["amount"])
+                    if (
+                        not share.is_finite()
+                        or self._row(connection, *key, symbol, position_side) is None
+                    ):
+                        raise VirtualPositionError("invalid saved allocation or owner")
+                    allocations[key] = share
+                if sum(allocations.values(), Decimal(0)) != total_funding:
+                    raise VirtualPositionError("funding allocation total conflicts")
+                return allocations
             rows = connection.execute(
                 """
                 SELECT * FROM virtual_positions
@@ -308,20 +314,19 @@ class VirtualPositionStore:
                     "INSERT INTO virtual_funding_allocations VALUES (?, ?, ?, ?)",
                     (event_id, key[0], key[1], str(share)),
                 )
-                if not replay:
-                    self._upsert(
-                        connection,
-                        strategy_id=key[0],
-                        run_id=key[1],
-                        symbol=symbol,
-                        position_side=position_side,
-                        quantity=Decimal(row["quantity"]),
-                        entry_notional=Decimal(row["entry_notional"]),
-                        realized_pnl=Decimal(row["realized_pnl"]),
-                        commission=Decimal(row["commission"]),
-                        funding=Decimal(row["funding"]) + share,
-                        occurred_at=occurred_at,
-                    )
+                self._upsert(
+                    connection,
+                    strategy_id=key[0],
+                    run_id=key[1],
+                    symbol=symbol,
+                    position_side=position_side,
+                    quantity=Decimal(row["quantity"]),
+                    entry_notional=Decimal(row["entry_notional"]),
+                    realized_pnl=Decimal(row["realized_pnl"]),
+                    commission=Decimal(row["commission"]),
+                    funding=Decimal(row["funding"]) + share,
+                    occurred_at=occurred_at,
+                )
         return allocations
 
     def apply_funding_allocation(
@@ -345,15 +350,14 @@ class VirtualPositionStore:
             "position_side": position_side.value,
             "amount": str(amount),
         }
-        with self._transaction() as connection:
-            replay = self._claim_event(
-                connection, event_id, "FUNDING_ALLOCATION", payload, occurred_at
-            )
-            if replay:
-                return
+        with self._funding_event(
+            event_id, "FUNDING_ALLOCATION", payload, occurred_at
+        ) as (connection, replay):
             row = self._row(connection, strategy_id, run_id, symbol, position_side)
             if row is None:
                 raise VirtualPositionError("funding allocation has no historical owner")
+            if replay:
+                return
             self._upsert(
                 connection,
                 strategy_id=strategy_id,
@@ -586,24 +590,73 @@ class VirtualPositionStore:
             ),
         )
 
+    @contextmanager
+    def _funding_event(
+        self,
+        event_id: str,
+        event_type: str,
+        payload: Mapping[str, str],
+        occurred_at: datetime,
+    ) -> Iterator[tuple[sqlite3.Connection, bool]]:
+        # Inspect committed evidence and its owner in the same WAL snapshot.
+        # Release the reader before acquiring a writer. Never upgrade a stale read.
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with (
+            closing(
+                sqlite3.connect(uri, uri=True, isolation_level=None, timeout=10)
+            ) as reader,
+            reader,
+        ):
+            reader.row_factory = sqlite3.Row
+            reader.execute("BEGIN")
+            if self._matches_event(reader, event_id, event_type, payload, occurred_at):
+                yield reader, True
+                return
+        # A concurrent process can commit between the read and BEGIN IMMEDIATE.
+        with self._transaction() as writer:
+            replay = self._claim_event(
+                writer, event_id, event_type, payload, occurred_at
+            )
+            yield writer, replay
+
     @staticmethod
-    def _claim_event(
+    def _matches_event(
         connection: sqlite3.Connection,
         event_id: str,
         event_type: str,
         payload: Mapping[str, str],
         occurred_at: datetime,
     ) -> bool:
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        digest = hashlib.sha256(encoded.encode()).hexdigest()
         row = connection.execute(
-            "SELECT event_type, payload_hash FROM virtual_position_events WHERE event_id = ?",
+            "SELECT event_type, payload_json, payload_hash, occurred_at "
+            "FROM virtual_position_events WHERE event_id = ?",
             (event_id,),
         ).fetchone()
-        if row is not None:
-            if row["event_type"] != event_type or row["payload_hash"] != digest:
-                raise VirtualPositionError("duplicate event identity conflicts")
+        if row is None:
+            return False
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        if (
+            row["event_type"] != event_type
+            or row["payload_json"] != encoded
+            or row["payload_hash"] != hashlib.sha256(encoded.encode()).hexdigest()
+            or datetime.fromisoformat(row["occurred_at"]) != occurred_at
+        ):
+            raise VirtualPositionError("duplicate event identity conflicts")
+        return True
+
+    @classmethod
+    def _claim_event(
+        cls,
+        connection: sqlite3.Connection,
+        event_id: str,
+        event_type: str,
+        payload: Mapping[str, str],
+        occurred_at: datetime,
+    ) -> bool:
+        if cls._matches_event(connection, event_id, event_type, payload, occurred_at):
             return True
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
         connection.execute(
             """
             INSERT INTO virtual_position_events(
@@ -614,22 +667,20 @@ class VirtualPositionStore:
         )
         return False
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, isolation_level=None, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
-        return connection
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with (
+            closing(
+                sqlite3.connect(self.path, isolation_level=None, timeout=10)
+            ) as connection,
+            connection,
+        ):
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout = 10000")
+            yield connection
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        connection = self._connect()
-        try:
+        with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
-            connection.execute("COMMIT")
-        except BaseException:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            raise
-        finally:
-            connection.close()

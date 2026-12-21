@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from importlib import resources
@@ -110,28 +110,31 @@ class SQLiteAccountingStore:
         os.chmod(self.path, 0o600)
 
     def _connect(self, *, read_only: bool = False) -> sqlite3.Connection:
-        if read_only:
-            connection = sqlite3.connect(
-                f"file:{self.path.resolve()}?mode=ro",
-                uri=True,
-                timeout=5,
-                isolation_level=None,
-            )
-            connection.execute("PRAGMA query_only = ON")
-        else:
-            connection = sqlite3.connect(self.path, timeout=5, isolation_level=None)
-            mode = str(connection.execute("PRAGMA journal_mode = WAL").fetchone()[0])
-            if mode.lower() != "wal":
-                connection.close()
-                raise LedgerIntegrityError("SQLite WAL mode is required")
-            connection.execute("PRAGMA synchronous = FULL")
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+        database = (
+            self.path.resolve().as_uri() + "?mode=ro" if read_only else str(self.path)
+        )
+        connection = sqlite3.connect(
+            database, uri=read_only, timeout=5, isolation_level=None
+        )
+        try:
+            if read_only:
+                connection.execute("PRAGMA query_only = ON")
+            else:
+                mode = str(
+                    connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                )
+                if mode.lower() != "wal":
+                    raise LedgerIntegrityError("SQLite WAL mode is required")
+                connection.execute("PRAGMA synchronous = FULL")
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 5000")
+            if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+                raise LedgerIntegrityError("SQLite foreign keys are required")
+            return connection
+        except BaseException:
             connection.close()
-            raise LedgerIntegrityError("SQLite foreign keys are required")
-        return connection
+            raise
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -225,7 +228,7 @@ class SQLiteAccountingStore:
             )
 
     def get_pool(self, pool_id: str) -> sqlite3.Row:
-        with self._connect(read_only=True) as connection:
+        with self.read_connection() as connection:
             row = connection.execute(
                 "SELECT * FROM strategy_pools WHERE pool_id = ? AND active = 1",
                 (pool_id,),
@@ -235,7 +238,7 @@ class SQLiteAccountingStore:
         return cast(sqlite3.Row, row)
 
     def get_pool_for_strategy(self, strategy_id: str) -> sqlite3.Row:
-        with self._connect(read_only=True) as connection:
+        with self.read_connection() as connection:
             row = connection.execute(
                 "SELECT * FROM strategy_pools WHERE strategy_id = ? AND active = 1",
                 (strategy_id,),
@@ -245,7 +248,7 @@ class SQLiteAccountingStore:
         return cast(sqlite3.Row, row)
 
     def event_result(self, event: SourceEvent) -> Mapping[str, str] | None:
-        with self._connect(read_only=True) as connection:
+        with self.read_connection() as connection:
             row = connection.execute(
                 "SELECT payload_hash, result_json FROM source_events WHERE event_id = ?",
                 (event.event_id,),
@@ -468,7 +471,7 @@ class SQLiteAccountingStore:
         )
 
     def investor_view_by_id(self, investor_id: str) -> InvestorView:
-        with self._connect(read_only=True) as connection:
+        with self.read_connection() as connection:
             rows = connection.execute(
                 """
                 SELECT i.investor_id, i.display_name, s.pool_id, s.units,
@@ -516,7 +519,7 @@ class SQLiteAccountingStore:
         )
 
     def investor_id_for_email(self, email: str) -> str | None:
-        with self._connect(read_only=True) as connection:
+        with self.read_connection() as connection:
             row = connection.execute(
                 """
                 SELECT investor_id FROM verified_email_addresses
@@ -527,7 +530,7 @@ class SQLiteAccountingStore:
         return None if row is None else str(row["investor_id"])
 
     def audit_ledger(self) -> int:
-        with self._connect(read_only=True) as connection:
+        with self.read_connection() as connection:
             transactions = connection.execute(
                 "SELECT * FROM ledger_transactions ORDER BY sequence"
             ).fetchall()
@@ -601,7 +604,7 @@ class SQLiteAccountingStore:
         return len(transactions)
 
     def integrity_check(self) -> None:
-        with self._connect(read_only=True) as connection:
+        with self.read_connection() as connection:
             result = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
         if result != "ok":
             raise LedgerIntegrityError(f"SQLite integrity check failed: {result}")
@@ -609,13 +612,11 @@ class SQLiteAccountingStore:
     def backup(self, destination: str | Path) -> None:
         target = Path(destination)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        source_connection = self._connect(read_only=True)
-        target_connection = sqlite3.connect(target)
-        try:
-            source_connection.backup(target_connection)
-        finally:
-            target_connection.close()
-            source_connection.close()
+        with (
+            self.read_connection() as source,
+            closing(sqlite3.connect(target)) as destination_db,
+        ):
+            source.backup(destination_db)
         os.chmod(target, 0o600)
 
     def operational_fingerprint(self) -> Mapping[str, Any]:
@@ -632,7 +633,7 @@ class SQLiteAccountingStore:
             "statements",
             "email_outbox_messages",
         )
-        with self._connect(read_only=True) as connection:
+        with self.read_connection() as connection:
             counts = {
                 table: int(
                     connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]

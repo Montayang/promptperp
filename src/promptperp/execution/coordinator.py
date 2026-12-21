@@ -114,10 +114,6 @@ class ExecutionCoordinator:
             )
         except RequestUnknown:
             raise
-        self._confirm_owned_order(
-            snapshot.entry_client_order_id,
-            order.order_id,
-        )
         return self._apply_entry_order(order)
 
     def submit_close(
@@ -176,7 +172,6 @@ class ExecutionCoordinator:
             )
         except RequestUnknown:
             raise
-        self._confirm_owned_order(close_id, order.order_id)
         return self._apply_close_order(order)
 
     def recover_close(self) -> ExecutionSnapshot:
@@ -185,6 +180,11 @@ class ExecutionCoordinator:
             raise ReconciliationFailed("close is not awaiting reconciliation")
         if not snapshot.close_client_order_id:
             raise ReconciliationFailed("close client order identity is missing")
+        if snapshot.close_client_order_id in {
+            snapshot.stop_client_order_id,
+            snapshot.take_profit_client_order_id,
+        }:
+            raise ReconciliationFailed("triggered close requires protection recovery")
         try:
             order = self.execution_gateway.get_order(
                 symbol=snapshot.intent.symbol,
@@ -192,7 +192,6 @@ class ExecutionCoordinator:
             )
         except RequestUnknown as exc:
             raise ReconciliationFailed("close order remains unknown") from exc
-        self._confirm_owned_order(snapshot.close_client_order_id, order.order_id)
         return self._apply_close_order(order)
 
     def recover_protection_close(
@@ -202,7 +201,20 @@ class ExecutionCoordinator:
         """Confirm a stop/take-profit trigger as the owned complete close."""
 
         snapshot = self._snapshot()
-        if snapshot.state is not ExecutionState.PROTECTED:
+        resuming = snapshot.state is ExecutionState.CLOSING
+        if resuming:
+            if (
+                not snapshot.close_exchange_order_id
+                or snapshot.close_client_order_id
+                not in {
+                    snapshot.stop_client_order_id,
+                    snapshot.take_profit_client_order_id,
+                }
+            ):
+                raise ReconciliationFailed(
+                    "missing durable protection trigger evidence"
+                )
+        elif snapshot.state is not ExecutionState.PROTECTED:
             raise ReconciliationFailed("execution is not awaiting a protection close")
         try:
             triggered = gateway.get_triggered_close(snapshot=snapshot)
@@ -228,18 +240,26 @@ class ExecutionCoordinator:
             raise ReconciliationFailed(
                 "triggered protection close does not match intent"
             )
-        if self.ownership_sink is not None:
-            self.ownership_sink.confirm_algo_trigger(
-                client_order_id=triggered.protection_client_order_id,
-                exchange_order_id=order.order_id,
+        if resuming:
+            if (snapshot.close_client_order_id, snapshot.close_exchange_order_id) != (
+                triggered.protection_client_order_id,
+                order.order_id,
+            ):
+                raise ReconciliationFailed("protection trigger changed during recovery")
+        else:
+            if self.ownership_sink is not None:
+                self.ownership_sink.confirm_algo_trigger(
+                    client_order_id=triggered.protection_client_order_id,
+                    exchange_order_id=order.order_id,
+                )
+            self.state_machine.transition(
+                ExecutionState.CLOSING,
+                reason="owned exchange protection triggered",
+                updates={
+                    "close_client_order_id": triggered.protection_client_order_id,
+                    "close_exchange_order_id": order.order_id,
+                },
             )
-        self.state_machine.transition(
-            ExecutionState.CLOSING,
-            reason="owned exchange protection triggered",
-            updates={
-                "close_client_order_id": triggered.protection_client_order_id,
-            },
-        )
         return self.state_machine.transition(
             ExecutionState.CLOSED,
             reason="protection close fully filled",
@@ -264,10 +284,8 @@ class ExecutionCoordinator:
         if snapshot.state is not ExecutionState.CLOSED:
             raise ReconciliationFailed("execution is not ready for settlement")
         if (
-            snapshot.stop_client_order_id
-            and snapshot.take_profit_client_order_id
-            and not snapshot.metadata.get("protection_cleanup_confirmed")
-        ):
+            snapshot.stop_client_order_id or snapshot.take_profit_client_order_id
+        ) and snapshot.metadata.get("protection_cleanup_confirmed") is not True:
             raise ReconciliationFailed("execution protection cleanup is not confirmed")
         return self.state_machine.transition(
             ExecutionState.SETTLED,
@@ -288,7 +306,7 @@ class ExecutionCoordinator:
         snapshot = self._snapshot()
         if snapshot.state is not ExecutionState.CLOSED:
             raise ReconciliationFailed("execution is not closed for protection cleanup")
-        if snapshot.metadata.get("protection_cleanup_confirmed"):
+        if snapshot.metadata.get("protection_cleanup_confirmed") is True:
             return snapshot
         try:
             gateway.cancel_open_protection(snapshot=snapshot)
@@ -328,7 +346,6 @@ class ExecutionCoordinator:
             )
         except RequestUnknown as exc:
             raise ReconciliationFailed("entry order remains unknown") from exc
-        self._confirm_owned_order(snapshot.entry_client_order_id, order.order_id)
         return self._apply_entry_order(order)
 
     def ensure_protection(self, gateway: ProtectionGateway) -> ExecutionSnapshot:
@@ -382,6 +399,8 @@ class ExecutionCoordinator:
             raise ProtectionFailed("protection confirmation failed") from exc
         if not stop_exchange_id or not take_exchange_id:
             raise ProtectionFailed("both protection orders were not confirmed")
+        if stop_exchange_id == take_exchange_id:
+            raise ProtectionFailed("protection orders must have distinct identities")
         self._confirm_owned_order(stop_id, stop_exchange_id)
         self._confirm_owned_order(take_id, take_exchange_id)
         return self.state_machine.transition(
@@ -393,12 +412,24 @@ class ExecutionCoordinator:
             },
         )
 
+    @staticmethod
+    def _validate_progress(order: Order) -> None:
+        if (
+            order.status
+            not in {OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED}
+            or (order.status is OrderStatus.NEW and order.executed_quantity != 0)
+            or (order.executed_quantity > 0 and order.average_price <= 0)
+        ):
+            raise ReconciliationFailed("unsafe order status or execution evidence")
+
     def _apply_entry_order(self, order: Order) -> ExecutionSnapshot:
         snapshot = self._snapshot()
         intent = snapshot.intent
         if (
             order.symbol != intent.symbol
             or order.client_order_id != snapshot.entry_client_order_id
+            or snapshot.exchange_order_id not in (None, order.order_id)
+            or order.executed_quantity < snapshot.filled_quantity
             or order.side is not intent.side
             or order.position_side is not intent.position_side
             or order.requested_quantity != intent.quantity
@@ -406,6 +437,8 @@ class ExecutionCoordinator:
             raise ReconciliationFailed(
                 "exchange order ownership or intent does not match"
             )
+        self._validate_progress(order)
+        self._confirm_owned_order(snapshot.entry_client_order_id, order.order_id)
         updates = {
             "exchange_order_id": order.order_id,
             "filled_quantity": order.executed_quantity,
@@ -442,6 +475,8 @@ class ExecutionCoordinator:
             or not snapshot.close_client_order_id
             or order.symbol != intent.symbol
             or order.client_order_id != snapshot.close_client_order_id
+            or snapshot.close_exchange_order_id not in (None, order.order_id)
+            or order.executed_quantity < snapshot.close_filled_quantity
             or order.side is not expected_side
             or order.position_side is not intent.position_side
             or order.requested_quantity != snapshot.filled_quantity
@@ -449,6 +484,8 @@ class ExecutionCoordinator:
             raise ReconciliationFailed(
                 "exchange close order ownership or intent does not match"
             )
+        self._validate_progress(order)
+        self._confirm_owned_order(snapshot.close_client_order_id, order.order_id)
         updates = {
             "close_exchange_order_id": order.order_id,
             "close_filled_quantity": order.executed_quantity,

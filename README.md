@@ -77,9 +77,15 @@ Run only the bundled offline demonstrations:
 ```bash
 python examples/offline_agent_pipeline.py
 python examples/offline_platform.py
+python examples/offline_execution_recovery.py
 ```
 
-Neither command reads `.env`, connects to Binance, sends email or permits execution.
+These examples run without reading `.env`, connecting to Binance, sending email or enabling trades.
+
+The recovery example covers request admission, fill confirmation, a settlement
+hold and replay after restart. Read the [execution and migration guide](docs/EXECUTION_RELIABILITY.md)
+before upgrading. Basket transitions require explicit `rules`. Live deployment
+still requires Testnet protocol acceptance.
 
 ## Project status
 

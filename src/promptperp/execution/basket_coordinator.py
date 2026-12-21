@@ -135,7 +135,9 @@ class BasketExecutionCoordinator:
         self, leg: BasketExecutionLeg, order: Order
     ) -> BasketExecutionSnapshot:
         if (
-            order.symbol != leg.adjustment.symbol
+            leg.exchange_order_id not in (None, order.order_id)
+            or order.executed_quantity < leg.filled_quantity
+            or order.symbol != leg.adjustment.symbol
             or order.client_order_id != leg.client_order_id
             or order.side is not self._order_side(leg)
             or order.position_side is not leg.adjustment.position_side
@@ -144,6 +146,20 @@ class BasketExecutionCoordinator:
             raise ReconciliationFailed("basket order does not match its owned leg")
         if order.status is OrderStatus.UNKNOWN:
             raise ReconciliationFailed("basket order status remains unknown")
+        if (
+            (order.executed_quantity > 0 and order.average_price <= 0)
+            or (
+                order.executed_quantity > 0
+                and order.status in {OrderStatus.NEW, OrderStatus.REJECTED}
+            )
+            or (
+                order.executed_quantity == order.requested_quantity
+                and order.status is not OrderStatus.FILLED
+            )
+        ):
+            raise ReconciliationFailed(
+                "basket order has contradictory execution evidence"
+            )
         self.fill_route_sink.confirm(
             client_order_id=leg.client_order_id,
             exchange_order_id=order.order_id,

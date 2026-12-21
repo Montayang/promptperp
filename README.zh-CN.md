@@ -72,9 +72,14 @@ python -m pip install --no-deps -e .
 ```bash
 python examples/offline_agent_pipeline.py
 python examples/offline_platform.py
+python examples/offline_execution_recovery.py
 ```
 
-这两个命令都不会读取 `.env`、连接币安、发送邮件或允许执行交易。
+这些示例都不会读取 `.env`、连接币安、发送邮件或允许执行交易。
+
+恢复示例演示如何预留请求额度、核对成交、暂停结算和重启后去重。
+升级前请阅读[执行可靠性与迁移说明](docs/EXECUTION_RELIABILITY.zh-CN.md)。
+组合调仓需要显式提供 `rules`，实盘部署仍须通过测试网协议验收。
 
 ## 项目状态
 

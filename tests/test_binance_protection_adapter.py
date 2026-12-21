@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -63,6 +64,8 @@ class ProtectionRest:
             "quantity": kwargs["quantity"],
             "triggerPrice": kwargs["trigger_price"],
             "algoStatus": "NEW",
+            "closePosition": False,
+            "reduceOnly": False,
             "actualOrderId": "0",
         }
         self.algo_rows.append(row)
@@ -282,7 +285,137 @@ def test_cleanup_cancels_only_owned_untriggered_protection_orders():
     rest.algo_rows[1]["algoStatus"] = "TRIGGERED"
     rest.algo_rows[1]["actualOrderId"] = "close-42"
 
-    protection.cancel_open_protection(snapshot=snapshot(ExecutionState.CLOSED))
+    closed = replace(
+        snapshot(ExecutionState.CLOSED),
+        close_client_order_id="take-1",
+        close_exchange_order_id="close-42",
+    )
+    protection.cancel_open_protection(snapshot=closed)
+    protection.cancel_open_protection(snapshot=closed)
 
     assert rest.cancel_calls == [{"client_algo_id": "stop-1"}]
     assert rest.algo_rows[0]["algoStatus"] == "CANCELED"
+
+
+def active_pair():
+    rest = ProtectionRest()
+    protection = adapter(rest)
+    protection.place_protection(
+        snapshot=snapshot(),
+        stop_client_order_id="stop-1",
+        take_profit_client_order_id="take-1",
+    )
+    return rest, protection
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"algoId": "unexpected"},
+        {"quantity": "3"},
+        {"closePosition": True},
+        {"closePosition": None},
+        {"reduceOnly": "false"},
+        {"reduceOnly": None},
+        {"algoStatus": "PENDING"},
+        {"algoStatus": "TRIGGERED"},
+        {"symbol": "ETHUSDT"},
+        {"actualOrderId": "another-close", "algoStatus": "FINISHED"},
+    ],
+)
+def test_cleanup_validates_both_orders_before_any_cancel(overrides):
+    rest, protection = active_pair()
+    rest.algo_rows[1].update(overrides)
+    with pytest.raises(RequestUnknown):
+        protection.cancel_open_protection(snapshot=snapshot(ExecutionState.CLOSED))
+    assert not rest.cancel_calls
+
+
+def test_second_trigger_during_cancel_is_not_success():
+    rest, protection = active_pair()
+    cancel = rest.cancel_algo_order
+
+    def race(**kwargs):
+        result = cancel(**kwargs)
+        rest.algo_rows[0].update(actualOrderId="second-exit", algoStatus="TRIGGERED")
+        return result
+
+    rest.cancel_algo_order = race
+    with pytest.raises(RequestUnknown, match="second exit"):
+        protection.cancel_open_protection(snapshot=snapshot(ExecutionState.CLOSED))
+    assert rest.cancel_calls == [{"client_algo_id": "stop-1"}]
+
+
+def test_unknown_cancel_then_recovery_only_cancels_remaining_order():
+    rest, protection = active_pair()
+    original = rest.cancel_algo_order
+
+    def accepted_timeout(**kwargs):
+        original(**kwargs)
+        raise TimeoutError()
+
+    rest.cancel_algo_order = accepted_timeout
+    with pytest.raises(RequestUnknown, match="outcome is unknown"):
+        protection.cancel_open_protection(snapshot=snapshot(ExecutionState.CLOSED))
+    rest.cancel_algo_order = original
+    protection.cancel_open_protection(snapshot=snapshot(ExecutionState.CLOSED))
+    assert [r["client_algo_id"] for r in rest.cancel_calls] == ["stop-1", "take-1"]
+
+
+def test_only_active_orders_confirm_protection():
+    rest, protection = active_pair()
+    row = rest.algo_rows[0]
+    row["reduceOnly"] = True
+
+    def read():
+        return protection.get_protection_order_id(
+            snapshot=snapshot(), client_order_id="stop-1", role="STOP"
+        )
+
+    assert read() == "9001"
+    assert "reduce_only" not in rest.algo_calls[0]
+    for status in ("FINISHED", "UNKNOWN", "EXPIRED", "CANCELED", "REJECTED"):
+        row["algoStatus"] = status
+        with pytest.raises(RequestUnknown):
+            read()
+    row.update(algoStatus="NEW", actualOrderId="child")
+    with pytest.raises(RequestUnknown):
+        read()
+
+
+def test_short_protection_reverses_trigger_direction():
+    rest = ProtectionRest()
+    filled = snapshot()
+    short = replace(
+        filled,
+        intent=replace(
+            filled.intent, side=OrderSide.SELL, position_side=PositionSide.SHORT
+        ),
+    )
+    adapter(rest).place_protection(
+        snapshot=short,
+        stop_client_order_id="stop-1",
+        take_profit_client_order_id="take-1",
+    )
+    assert [(r["side"], r["trigger_price"]) for r in rest.algo_calls] == [
+        ("BUY", "100.5"),
+        ("BUY", "99.0"),
+    ]
+
+
+def test_bad_direction_or_tick_rounding_cannot_leave_partial_protection():
+    rest = ProtectionRest()
+    filled = snapshot()
+    for invalid in (
+        replace(
+            filled, intent=replace(filled.intent, position_side=PositionSide.SHORT)
+        ),
+        replace(filled, average_price=Decimal("1")),
+    ):
+        with pytest.raises(ResponseShapeError):
+            adapter(rest).place_protection(
+                snapshot=invalid,
+                stop_client_order_id="stop-1",
+                take_profit_client_order_id="take-1",
+            )
+    assert not rest.algo_calls
