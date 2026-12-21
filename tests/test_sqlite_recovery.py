@@ -1,9 +1,12 @@
 """Exercise file-backed recovery without relying on garbage collection."""
 
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -200,3 +203,32 @@ def test_failed_connection_setup_closes_handle(tmp_path, monkeypatch, cls):
         cls(tmp_path / "state.db").initialize()
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         opened[0].execute("SELECT 1")
+
+
+@pytest.mark.parametrize("first", ["storage", "accounting"])
+def test_public_storage_import_does_not_depend_on_import_order(tmp_path, first):
+    # Pytest collection preloads both packages and can mask circular imports.
+    src = Path(__file__).resolve().parents[1] / "src"
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            """
+import importlib, sys
+from importlib.resources import files
+sys.path.insert(0, sys.argv[1])
+importlib.import_module("promptperp." + sys.argv[2])
+from promptperp.storage import SCHEMA_VERSION, SQLiteAccountingStore, SQLiteShadowEventStore
+from promptperp.accounting import InvestorAccountingService, ShadowAccountingSync
+migrations = files("promptperp.storage.migrations")
+assert len([p for p in migrations.iterdir() if p.name.endswith(".sql")]) == SCHEMA_VERSION
+""",
+            str(src),
+            first,
+        ],
+        check=True,
+        cwd=tmp_path,
+        env={},
+    )

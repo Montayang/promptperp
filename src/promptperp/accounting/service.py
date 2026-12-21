@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime
 from decimal import Decimal
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 from promptperp.accounting.allocation import issue_units, redeem_units
 from promptperp.accounting.attribution import require_owned_settlement
@@ -29,7 +29,9 @@ from promptperp.accounting.models import (
 )
 from promptperp.accounting.reconciliation import reconcile, require_cash_flow_window
 from promptperp.accounting.valuation import value_pool
-from promptperp.storage.accounting_sqlite import SQLiteAccountingStore
+
+if TYPE_CHECKING:
+    from promptperp.storage.accounting_sqlite import SQLiteAccountingStore
 
 
 def _d(value: object) -> Decimal:

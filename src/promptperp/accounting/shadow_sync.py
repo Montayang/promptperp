@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from promptperp.accounting.errors import LedgerIntegrityError
 from promptperp.accounting.exchange_events import (
@@ -12,7 +12,9 @@ from promptperp.accounting.exchange_events import (
 )
 from promptperp.accounting.models import TradingSettlement
 from promptperp.accounting.service import InvestorAccountingService
-from promptperp.storage.shadow_events_sqlite import SQLiteShadowEventStore
+
+if TYPE_CHECKING:
+    from promptperp.storage.shadow_events_sqlite import SQLiteShadowEventStore
 
 
 class AccountEventReader(Protocol):

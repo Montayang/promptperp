@@ -7,8 +7,15 @@ Semantic Versioning after the first tagged release.
 
 ## [Unreleased]
 
+### Security
+
+- Update aiohttp to 3.14.4, its yarl dependency to 1.25.1, certifi to 2026.10.19
+  and build tooling to setuptools 84.1.0. Rebuild development environments
+  from both requirements files. The package also declares minimum fixed versions.
+
 ### Fixed
 
+- Allow a fresh interpreter to import storage before accounting and load packaged migrations.
 - Compare live monetary approvals without float rounding; reject non-finite or
   non-positive money before external effects. Preserve valid legacy numeric callers.
 - Guard fractional settlement persistence and idempotent restart replay with synthetic
