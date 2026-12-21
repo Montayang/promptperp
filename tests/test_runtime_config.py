@@ -216,3 +216,13 @@ def test_invalid_approval_money_fails_at_construction(field, value):
 def test_valid_decimal_integer_and_legacy_float_requests(value):
     config = make_live_config()
     config.require_account_mutation("synthetic order", margin=value, notional=value)
+
+
+@pytest.mark.parametrize("invalid", [True, 0, -1, 5.9, "1", float("nan")])
+def test_leverage_cannot_be_truncated_or_coerced(invalid):
+    with pytest.raises(RuntimeConfigurationError):
+        make_approval(max_leverage=invalid)
+    with pytest.raises(ExternalEffectBlocked, match="positive integer"):
+        make_live_config(make_approval()).require_account_mutation(
+            "synthetic order", leverage=invalid
+        )

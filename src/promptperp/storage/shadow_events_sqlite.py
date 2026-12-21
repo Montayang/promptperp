@@ -7,7 +7,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Mapping, cast
 
-from promptperp.accounting.errors import DuplicateEventConflict
+from promptperp.accounting.errors import DuplicateEventConflict, LedgerIntegrityError
 from promptperp.accounting.exchange_events import OwnedSettlementTotals
 from promptperp.storage.accounting_sqlite import SQLiteAccountingStore
 
@@ -269,16 +269,36 @@ class SQLiteShadowEventStore:
     ) -> bool:
         payload_json = _canonical_json(payload)
         payload_hash = hashlib.sha256(payload_json.encode()).hexdigest()
-        with self.accounting_store.transaction() as connection:
+
+        if status not in {"QUARANTINED", "VERIFIED_PENDING_LEDGER"}:
+            raise ValueError("invalid initial event status")
+
+        def replay(connection: sqlite3.Connection) -> bool:
             row = connection.execute(
-                "SELECT payload_hash FROM shadow_exchange_events WHERE event_id = ?",
+                """SELECT event_type, occurred_at, payload_json, payload_hash, status
+                   FROM shadow_exchange_events WHERE event_id = ?""",
                 (event_id,),
             ).fetchone()
-            if row is not None:
-                if str(row["payload_hash"]) != payload_hash:
-                    raise DuplicateEventConflict(
-                        "exchange event ID was reused with different payload"
-                    )
+            if row is None:
+                return False
+            posted = status == "VERIFIED_PENDING_LEDGER" and row["status"] == "POSTED"
+            if (
+                row["event_type"] != event_type
+                or row["occurred_at"] != occurred_at.isoformat()
+                or row["payload_json"] != payload_json
+                or row["payload_hash"] != payload_hash
+                or (row["status"] != status and not posted)
+            ):
+                raise DuplicateEventConflict(
+                    "exchange event identity, payload or ownership changed"
+                )
+            return True
+
+        with self.accounting_store.read_connection() as reader:
+            if replay(reader):
+                return False
+        with self.accounting_store.transaction() as connection:
+            if replay(connection):
                 return False
             connection.execute(
                 """
@@ -302,7 +322,7 @@ class SQLiteShadowEventStore:
 
     def mark_posted(self, event_id: str) -> None:
         with self.accounting_store.transaction() as connection:
-            connection.execute(
+            result = connection.execute(
                 """
                 UPDATE shadow_exchange_events
                 SET status = 'POSTED', reason = 'posted to investor ledger'
@@ -310,6 +330,13 @@ class SQLiteShadowEventStore:
                 """,
                 (event_id,),
             )
+            if result.rowcount != 1:
+                row = connection.execute(
+                    "SELECT status FROM shadow_exchange_events WHERE event_id = ?",
+                    (event_id,),
+                ).fetchone()
+                if row is None or row["status"] != "POSTED":
+                    raise LedgerIntegrityError("cannot post an unverified event")
 
     def event_status(self, event_id: str) -> str | None:
         with self.accounting_store.read_connection() as connection:
@@ -331,7 +358,7 @@ class SQLiteShadowEventStore:
                 raise ValueError("cannot settle an unknown execution intent")
             rows = connection.execute(
                 """
-                SELECT event_type, payload_json
+                SELECT event_type, payload_json, payload_hash
                 FROM shadow_exchange_events
                 WHERE status IN ('VERIFIED_PENDING_LEDGER', 'POSTED')
                 ORDER BY occurred_at, event_id
@@ -343,7 +370,10 @@ class SQLiteShadowEventStore:
         funding = Decimal("0")
         event_count = 0
         for row in rows:
-            payload = json.loads(str(row["payload_json"]))
+            raw = str(row["payload_json"])
+            if hashlib.sha256(raw.encode()).hexdigest() != row["payload_hash"]:
+                raise LedgerIntegrityError("exchange event payload hash mismatch")
+            payload = json.loads(raw)
             if payload.get("intent_id") != intent_id:
                 continue
             if row["event_type"] == "TRADE":

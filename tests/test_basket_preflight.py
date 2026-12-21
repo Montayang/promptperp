@@ -343,3 +343,48 @@ def test_exact_minimum_increment_and_reduce_only_dust_are_distinct():
     del rules[first.symbol]
     with pytest.raises(BasketPreflightError, match="INCREASE_RULES_UNAVAILABLE"):
         plan_basket_rebalance(current_quantities=held, target=target, rules=rules)
+
+
+def test_step_and_notional_cannot_round_up_to_the_next_threshold():
+    rule = SymbolRules("TEST", Decimal("1"), Decimal("0"), Decimal("1"), Decimal("2"))
+    below = Decimal("1.9999999999999999999999999999999999")
+    assert rule.floor_quantity(below) == rule.floor_price(below) == Decimal("1")
+    with pytest.raises(ValueError, match="notional"):
+        rule.validate_notional(below, Decimal("1"))
+    with pytest.raises(ValueError, match="minimum"):
+        rule.floor_quantity(Decimal("0.1"))
+    with pytest.raises(ValueError, match="gross"):
+        BasketPolicy(Decimal("10"), 1, Decimal("0.50000000000000000000000000000000001"))
+
+
+@pytest.mark.parametrize("invalid", ["NaN", "Infinity", "-Infinity"])
+def test_rules_reject_non_finite_amounts(invalid):
+    rule = _rules({"TEST"})["TEST"]
+    with pytest.raises(ValueError, match="finite"):
+        rule.floor_price(Decimal(invalid))
+    with pytest.raises(ValueError, match="finite"):
+        rule.floor_quantity(Decimal(invalid))
+    with pytest.raises(ValueError, match="finite"):
+        SymbolRules("TEST", Decimal(invalid), Decimal("1"), Decimal("1"), Decimal("1"))
+
+
+def test_preflight_rejects_rules_for_another_instrument_and_inexact_increment():
+    targets = _targets()
+    rules = _rules(set(targets))
+    params = dict(
+        target_weights=targets,
+        prices=dict.fromkeys(targets, Decimal("10")),
+        rules=rules,
+        policy=BasketPolicy(Decimal("100"), 2, Decimal("0.25")),
+        taker_fee_rate=Decimal("0"),
+    )
+    plan = preflight_basket(**params)
+    with pytest.raises(BasketPreflightError, match="INEXACT_INCREMENT"):
+        plan_basket_rebalance(
+            current_quantities={("L00USDT", PositionSide.LONG): Decimal("1E-40")},
+            target=plan,
+            rules=rules,
+        )
+    rules["L00USDT"] = rules["S00USDT"]
+    with pytest.raises(BasketPreflightError, match="RULES_UNAVAILABLE"):
+        preflight_basket(**params)

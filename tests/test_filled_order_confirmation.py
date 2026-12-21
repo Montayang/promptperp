@@ -154,3 +154,34 @@ def test_current_sdk_numeric_rejections_are_definitive(monkeypatch, message, cod
     with pytest.raises(RequestRejected):
         submit(rest, monkeypatch)
     assert [name for name, _ in rest.calls] == ["new_order"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"symbol": "ETHUSDT"},
+        {"orderId": False},
+        {"clientOrderId": "other"},
+        {"side": "SELL"},
+        {"positionSide": "SHORT"},
+        {"origQty": "0.2"},
+        {"executedQty": "0.2"},
+        {"executedQty": "-1"},
+        {"status": "REJECTED", "clientOrderId": "other", "executedQty": "0"},
+        {"status": "REJECTED", "executedQty": None},
+        {"clientOrderId": "other", "avgPrice": "0", "executedQty": "0"},
+    ],
+)
+def test_wrong_direct_acknowledgement_never_binds_or_retries(monkeypatch, changes):
+    rest = FakeRestAPI()
+    original = rest.new_order
+
+    def contradict(**kwargs):
+        response = original(**kwargs)
+        response._value.update(changes)
+        return response
+
+    rest.new_order = contradict
+    with pytest.raises(RequestUnknown):
+        submit(rest, monkeypatch)
+    assert [name for name, _ in rest.calls] == ["new_order"]

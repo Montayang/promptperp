@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,7 +28,7 @@ class SQLiteInboxRegistry:
 
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS accepted_messages (
@@ -118,7 +119,7 @@ class SQLiteInboxRegistry:
         recipient = recipient_email.strip().casefold()
         if "@" not in recipient or not payload_text or occurred_at.tzinfo is None:
             raise ValueError("query reply is malformed")
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.row_factory = sqlite3.Row
             existing = connection.execute(
                 "SELECT * FROM query_replies WHERE reply_id = ?", (reply_id,)
@@ -154,7 +155,7 @@ class SQLiteInboxRegistry:
         return self._reply(row)
 
     def pending_replies(self) -> tuple[QueryReply, ...]:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
                 """
@@ -198,7 +199,7 @@ class SQLiteInboxRegistry:
     def mark_reply_sent(
         self, *, reply_id: str, delivery_id: str, occurred_at: datetime
     ) -> None:
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             cursor = connection.execute(
                 """
                 UPDATE query_replies SET status = 'SENT', updated_at = ?

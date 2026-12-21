@@ -35,8 +35,8 @@ class FillConfirmation:
 
     ``expected`` must come from confirmed cumulative fills, never target orders.
     All callbacks are read-only except ledger refresh / audit persistence. Each
-    transport read needs its own timeout; the deadline bounds retry admission,
-    not an already-running callback. No amount tolerance is applied.
+    transport read needs its own timeout; a late callback cannot be interrupted,
+    but its result cannot confirm a fill. No amount tolerance is applied.
     """
 
     def __init__(
@@ -75,20 +75,34 @@ class FillConfirmation:
             if before.get((symbol, side), Decimal(0))
             != expected.get((symbol, side), Decimal(0))
         )
-        started = self.monotonic()
+        started = last = self.monotonic()
+        if not math.isfinite(started):
+            raise ReconciliationFailed("invalid fill confirmation clock")
+
+        def check_time(delay: float = 0) -> None:
+            nonlocal last
+            now = self.monotonic()
+            if not math.isfinite(now) or now < last:
+                raise ReconciliationFailed("invalid fill confirmation clock")
+            if now - started + delay >= self.deadline:
+                raise ReconciliationFailed("fill confirmation deadline expired")
+            last = now
+
         for attempt in range(len(self.delays) + 1):
             if attempt:
                 delay = self.delays[attempt - 1]
-                if self.monotonic() - started + delay >= self.deadline:
-                    raise ReconciliationFailed("fill confirmation deadline expired")
+                check_time(delay)
                 self.sleep(delay)
-                if self.monotonic() - started >= self.deadline:
-                    raise ReconciliationFailed("fill confirmation deadline expired")
+                check_time()
                 self.refresh(affected)
+                check_time()
             owned = dict(self.read_owned())
             self._validate(owned)
+            check_time()
             physical: dict[tuple[str, PositionSide], Decimal] = {}
-            for position in self.read_positions():
+            positions = self.read_positions()
+            check_time()
+            for position in positions:
                 key = (position.symbol, position.side)
                 if key in physical:
                     raise ReconciliationFailed("duplicate physical position row")
@@ -113,6 +127,7 @@ class FillConfirmation:
             self.audit(
                 ConfirmationAttempt(attempt + 1, tuple(differences), explainable)
             )
+            check_time()
             if not differences:
                 return
             if not explainable or attempt == len(self.delays):

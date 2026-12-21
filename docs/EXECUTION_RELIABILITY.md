@@ -84,8 +84,9 @@ be approved separately and cannot assume unverified quantities or send blind ord
   Only explicit `-2013` missing-order index results are retried; other errors stay
   unknown. Every recovered response must match symbol, exchange order ID, client ID,
   side, position side and requested quantity, with exact FILLED quantity and price.
-- Position confirmation defaults to three observations within a five-second retry
-  admission window. Callback I/O is not forcibly interrupted. Extra positions,
+- Position confirmation defaults to three observations within five seconds,
+  including refresh, reads and audit. Set separate I/O timeouts. A late return or
+  clock regression blocks confirmation. Extra positions,
   unrelated changes, duplicate rows and quantities outside the confirmed transition
   fail immediately; no rounding tolerance hides ownership mismatches.
 - The request budget uses one local SQLite database per shared limit scope and pins
@@ -146,3 +147,35 @@ optional amount rather than use zero as a placeholder. A downstream runtime that
 already discarded precision needs a separately reviewed recovery using durable
 settlements and account reconciliation. Never widen a reconciliation tolerance or
 remove an unresolved barrier to hide a state mismatch.
+
+## Recovery evidence and upgrade checks
+
+- Use a positive integer for leverage. Pass finite `Decimal` amounts to domain
+  models. Tick and step rounding cannot promote a sub-threshold value, and an
+  increment that loses precision during subtraction blocks the plan.
+- Confirm the symbol, both order identities, sides and requested quantity before
+  recording ownership. A changed exchange ID or decreasing cumulative fill
+  blocks recovery. Never retry a write to resolve missing execution evidence.
+- The paired conditional adapter checks the stop and profit trigger directions
+  for both long and short entries. It requires explicit `closePosition=false`,
+  a boolean `reduceOnly`, exact quantity and two distinct active identities.
+  After a trigger, `recover_protection_close` can resume a `CLOSING` record only
+  with the same persisted protection client ID and filled child order ID.
+  Older interrupted records missing this evidence need supervised reconciliation.
+  After a full close, recheck both roles after each cancellation. A missing row,
+  another trigger or an uncertain cancellation blocks settlement.
+- The account event reader queries a known conditional order by ID. Unbound
+  recovery needs a unique client match for that symbol. Trade, fill and funding
+  history split full responses into disjoint, inclusive millisecond ranges.
+  Each call defaults to `max_reads=31`. Reserve and charge each actual request
+  including splits. A duplicate, a changed or missing observation, an out-of-range row,
+  a full single millisecond or insufficient budget invalidates the window.
+  Keep the previous checkpoint and reconcile again under a fresh reservation.
+- Replay of committed funding and shadow events checks the stored evidence on a
+  read connection. A miss is rechecked under the write transaction. A quarantined
+  row blocks each replay. When ledger posting is enabled, a nonzero posted event
+  must match its committed source result. A crash after ledger commit and before
+  the shadow status update resumes through the same event ID. No schema reset is
+  needed. Run `python examples/offline_execution_recovery.py` with synthetic data.
+- The deployment gate still requires the Testnet channel and a passing protocol
+  report. The offline checks do not establish live readiness.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -14,6 +15,7 @@ from promptperp.accounting import (
     ReportFrequency,
     ShadowAccountingSync,
 )
+from promptperp.accounting.errors import LedgerIntegrityError
 from promptperp.domain import OrderSide, PositionSide
 from promptperp.execution import TradeIntent
 from promptperp.storage import SQLiteAccountingStore, SQLiteShadowEventStore
@@ -214,12 +216,15 @@ def test_foreign_trade_is_quarantined_and_never_posted(tmp_path):
             ),
         )
     )
-    report = ShadowAccountingSync(
+    sync = ShadowAccountingSync(
         reader=reader,
         shadow_store=shadow_store,
         accounting_service=service,
         post_to_ledger=True,
-    ).sync(start=NOW, end=NOW + timedelta(hours=2))
+    )
+    report = sync.sync(start=NOW, end=NOW + timedelta(hours=2))
+    repeated = sync.sync(start=NOW, end=NOW + timedelta(hours=2))
+    assert not repeated.passed and repeated.quarantined_events == 1
 
     assert report.quarantined_events == 1
     assert shadow_store.event_status("binance:trade:BTCUSDT:foreign-1") == (
@@ -350,3 +355,75 @@ def test_settlement_totals_reject_unknown_intent(tmp_path):
 
     with pytest.raises(ValueError, match="unknown"):
         shadow_store.settlement_totals("missing-intent")
+
+
+def _funding_sync(tmp_path):
+    service, store, events = configured_accounting(tmp_path)
+    register_cycle(events)
+    funding = ExchangeFunding(
+        symbol="BTCUSDT",
+        transaction_id="sample-funding",
+        occurred_at=NOW + timedelta(minutes=30),
+        amount=Decimal("-0.12345678"),
+        asset="USDT",
+    )
+    reader = FakeReader(funding=(funding,))
+    sync = ShadowAccountingSync(
+        reader=reader,
+        shadow_store=events,
+        accounting_service=service,
+        post_to_ledger=True,
+    )
+    return sync, store, reader, funding
+
+
+@pytest.mark.parametrize(
+    "change", [{"amount": Decimal("-1")}, {"occurred_at": NOW + timedelta(minutes=31)}]
+)
+def test_posted_replay_checks_payload_and_time_without_a_writer(tmp_path, change):
+    sync, store, reader, funding = _funding_sync(tmp_path)
+    end = NOW + timedelta(hours=2)
+    assert sync.sync(start=NOW, end=end).posted_events == 1
+    with store.transaction():
+        assert sync.sync(start=NOW, end=end).duplicate_events == 1
+    reader.funding = (replace(funding, **change),)
+    with pytest.raises(DuplicateEventConflict):
+        sync.sync(start=NOW, end=end)
+
+
+def test_interrupted_post_recovers_once_and_verifies_totals(tmp_path, monkeypatch):
+    sync, store, _, funding = _funding_sync(tmp_path)
+    end = NOW + timedelta(hours=2)
+
+    def interrupted(event_id):
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sync.shadow_store, "mark_posted", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            sync.sync(start=NOW, end=end)
+    assert sync.sync(start=NOW, end=end).posted_events == 1
+    assert sync.sync(start=NOW, end=end).duplicate_events == 1
+    with store.transaction() as connection:
+        assert (
+            store.pool_cash(connection, "sample-pool")
+            == Decimal("1500") + funding.amount
+        )
+        connection.execute("UPDATE shadow_exchange_events SET payload_hash = 'invalid'")
+    with pytest.raises(LedgerIntegrityError, match="hash mismatch"):
+        sync.shadow_store.settlement_totals("intent-shadow")
+
+
+def test_posted_flag_alone_cannot_authorize_a_missing_ledger_post(tmp_path):
+    sync, store, _, funding = _funding_sync(tmp_path)
+    end = NOW + timedelta(hours=2)
+    sync.post_to_ledger = False
+    assert sync.sync(start=NOW, end=end).verified_events == 1
+    sync.shadow_store.mark_posted(funding.event_id)
+    sync.post_to_ledger = True
+    with pytest.raises(LedgerIntegrityError, match="no committed"):
+        sync.sync(start=NOW, end=end)
+    with store.read_connection() as connection:
+        assert store.pool_cash(connection, "sample-pool") == Decimal("1500")
+    with pytest.raises(LedgerIntegrityError, match="unverified"):
+        sync.shadow_store.mark_posted("missing")

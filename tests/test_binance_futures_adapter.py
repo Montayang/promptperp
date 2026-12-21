@@ -453,6 +453,8 @@ def test_order_query_requires_exactly_one_identifier(identifiers):
     "overrides",
     [
         {"orderId": None},
+        {"orderId": "different"},
+        {"symbol": "ETHUSDT"},
         {"side": "SIDEWAYS"},
         {"positionSide": None},
         {"executedQty": "3"},

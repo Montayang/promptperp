@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
 from pathlib import Path
 
+from public_content import forbidden_path, sensitive_content
+
 ROOT = Path(__file__).resolve().parents[1]
-FORBIDDEN_EXACT = {".env"}
-FORBIDDEN_PREFIXES = ("data/", "log/", "outputs/", "venv/", ".venv/")
-FORBIDDEN_SUFFIXES = (".pem", ".key", ".log", ".sqlite3", ".db")
 FORBIDDEN_PUBLIC_PREFIXES = (
     "src/promptperp/Clients/",
     "src/promptperp/Strategies/",
@@ -25,13 +23,6 @@ EXPECTED_STRATEGY_MODULES = {
     "src/promptperp/strategies/integration.py",
     "src/promptperp/strategies/threshold_momentum.py",
 }
-CREDENTIAL = re.compile(
-    r"""(?ix)
-    \b(api[_-]?key|api[_-]?secret|email[_-]?password|smtp[_-]?password)
-    \s*[:=]\s*["'][A-Za-z0-9_+/=-]{20,}["']
-    """
-)
-PRIVATE_KEY_MARKER = "-----BEGIN " + "PRIVATE KEY-----"
 
 
 def tracked_files() -> tuple[str, ...]:
@@ -49,28 +40,30 @@ def main() -> int:
     tracked = tracked_files()
     for relative in tracked:
         path = Path(relative)
-        if (
-            relative in FORBIDDEN_EXACT
-            or relative.startswith(FORBIDDEN_PREFIXES)
-            or path.suffix.lower() in FORBIDDEN_SUFFIXES
-            or "__pycache__" in path.parts
-            or ".egg-info" in relative
-        ):
+        if forbidden_path(relative) or ".egg-info" in relative:
             failures.append((relative, None, "forbidden tracked artifact"))
             continue
         if relative.startswith(FORBIDDEN_PUBLIC_PREFIXES):
             failures.append((relative, None, "private compatibility path"))
             continue
         absolute = ROOT / path
+        if any((ROOT / parent).is_symlink() for parent in (path, *path.parents)):
+            failures.append((relative, None, "links cannot be published"))
+            continue
+        if not absolute.is_file():
+            failures.append((relative, None, "expected a regular file"))
+            continue
         try:
             content = absolute.read_text(encoding="utf-8")
         except UnicodeDecodeError:
+            failures.append((relative, None, "unreviewed binary file"))
+            continue
+        if "\0" in content:
+            failures.append((relative, None, "unreviewed binary file"))
             continue
         for number, line in enumerate(content.splitlines(), start=1):
-            if PRIVATE_KEY_MARKER in line:
-                failures.append((relative, number, "private key material"))
-            if CREDENTIAL.search(line):
-                failures.append((relative, number, "credential-like assignment"))
+            if sensitive_content(line.encode("utf-8")):
+                failures.append((relative, number, "credential-like material"))
             if any(token in line.lower() for token in FORBIDDEN_PUBLIC_TOKENS):
                 failures.append((relative, number, "private project marker"))
     strategy_modules = {
@@ -91,7 +84,7 @@ def main() -> int:
             location = path if line is None else f"{path}:{line}"
             print(f"{location}: {reason}", file=sys.stderr)
         return 1
-    print(f"repository scan passed: {len(tracked_files())} candidate files")
+    print(f"repository scan passed: {len(tracked)} candidate files")
     return 0
 
 

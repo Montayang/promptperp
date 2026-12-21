@@ -65,7 +65,7 @@ class LiveRunApproval:
             raise RuntimeConfigurationError(
                 "live approval monetary limits must be finite and positive"
             ) from None
-        if self.max_leverage <= 0:
+        if type(self.max_leverage) is not int or self.max_leverage <= 0:
             raise RuntimeConfigurationError("live approval leverage must be positive")
         normalized_symbols = frozenset(
             symbol.upper() for symbol in self.allowed_symbols
@@ -124,7 +124,9 @@ class LiveRunApproval:
                 ) from None
             if amount > _positive_money(limit):
                 raise ExternalEffectBlocked(f"{field} exceeds the live approval")
-        if leverage is not None and int(leverage) > self.max_leverage:
+        if leverage is not None and (type(leverage) is not int or leverage <= 0):
+            raise ExternalEffectBlocked("leverage must be a positive integer")
+        if leverage is not None and leverage > self.max_leverage:
             raise ExternalEffectBlocked("leverage exceeds the live approval")
 
 

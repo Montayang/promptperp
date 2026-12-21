@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Protocol
 
+from promptperp.accounting.errors import LedgerIntegrityError
 from promptperp.accounting.exchange_events import (
     ExchangeFunding,
     ExchangeTrade,
@@ -194,24 +195,21 @@ class ShadowAccountingSync:
         payload: dict[str, str],
         observed_at: datetime,
     ) -> str:
-        current = self.shadow_store.event_status(settlement.event_id)
-        if current == "POSTED" or (current is not None and not self.post_to_ledger):
-            return "duplicate"
-        if current is None:
-            created = self.shadow_store.record_shadow_event(
-                event_id=settlement.event_id,
-                event_type=event_type,
-                occurred_at=settlement.occurred_at,
-                payload=payload,
-                status="VERIFIED_PENDING_LEDGER",
-                reason="ownership verified; investor ledger posting disabled",
-                observed_at=observed_at,
-            )
-            if not created:
-                return "duplicate"
+        created = self.shadow_store.record_shadow_event(
+            event_id=settlement.event_id,
+            event_type=event_type,
+            occurred_at=settlement.occurred_at,
+            payload=payload,
+            status="VERIFIED_PENDING_LEDGER",
+            reason="ownership verified, pending ledger posting",
+            observed_at=observed_at,
+        )
         if not self.post_to_ledger:
-            return "verified"
+            return "verified" if created else "duplicate"
         assert self.accounting_service is not None
+        current = self.shadow_store.event_status(settlement.event_id)
+        if current not in {"VERIFIED_PENDING_LEDGER", "POSTED"}:
+            raise LedgerIntegrityError("missing verified exchange event")
         if any(
             value != 0
             for value in (
@@ -220,7 +218,12 @@ class ShadowAccountingSync:
                 settlement.funding,
             )
         ):
+            if current == "POSTED":
+                self.accounting_service.verify_settlement(settlement)
+                return "duplicate"
             self.accounting_service.record_settlement(settlement)
+        elif current == "POSTED":
+            return "duplicate"
         self.shadow_store.mark_posted(settlement.event_id)
         return "posted"
 
@@ -235,7 +238,7 @@ class ShadowAccountingSync:
         reason: str,
         observed_at: datetime,
     ) -> str:
-        created = self.shadow_store.record_shadow_event(
+        self.shadow_store.record_shadow_event(
             event_id=event_id,
             event_type=event_type,
             occurred_at=occurred_at,
@@ -244,7 +247,7 @@ class ShadowAccountingSync:
             reason=reason,
             observed_at=observed_at,
         )
-        return "quarantined" if created else "duplicate"
+        return "quarantined"
 
     @staticmethod
     def _validate_window(start: datetime, end: datetime) -> None:

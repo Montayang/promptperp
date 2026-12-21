@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, ROUND_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal, Inexact, localcontext
 from enum import Enum
 from types import MappingProxyType
 from typing import Mapping
@@ -29,7 +29,10 @@ class BasketPolicy:
     def __post_init__(self) -> None:
         if not self.strategy_equity.is_finite() or self.strategy_equity <= 0:
             raise ValueError("strategy equity must be finite and positive")
-        if self.target_count_per_side <= 0:
+        if (
+            type(self.target_count_per_side) is not int
+            or self.target_count_per_side <= 0
+        ):
             raise ValueError("target count per side must be positive")
         decimals = (
             self.target_weight,
@@ -38,7 +41,14 @@ class BasketPolicy:
         )
         if not all(value.is_finite() and value > 0 for value in decimals):
             raise ValueError("basket policy fractions must be finite and positive")
-        expected = self.target_weight * Decimal(self.target_count_per_side * 2)
+        with localcontext() as ctx:
+            count = Decimal(self.target_count_per_side * 2)
+            ctx.prec = max(
+                ctx.prec,
+                len(self.target_weight.as_tuple().digits)
+                + len(count.as_tuple().digits),
+            )
+            expected = self.target_weight * count
         if expected > self.maximum_gross_fraction:
             raise ValueError("target basket exceeds the gross exposure limit")
 
@@ -115,6 +125,8 @@ def preflight_basket(
 
     if not taker_fee_rate.is_finite() or taker_fee_rate < 0:
         raise ValueError("taker fee rate must be finite and non-negative")
+    if any(not weight.is_finite() for weight in target_weights.values()):
+        raise BasketPreflightError("target weights must be finite")
     longs = [symbol for symbol, weight in target_weights.items() if weight > 0]
     shorts = [symbol for symbol, weight in target_weights.items() if weight < 0]
     if (
@@ -128,7 +140,7 @@ def preflight_basket(
         raise BasketPreflightError("a symbol cannot be both long and short")
 
     expected_weight = policy.target_weight
-    if any(abs(weight) != expected_weight for weight in target_weights.values()):
+    if any(weight.copy_abs() != expected_weight for weight in target_weights.values()):
         raise BasketPreflightError("target weights do not match the frozen contract")
 
     legs: list[BasketLeg] = []
@@ -139,12 +151,16 @@ def preflight_basket(
         if price is None or not price.is_finite() or price <= 0:
             failures.append(f"{symbol}:PRICE_UNAVAILABLE")
             continue
-        if symbol_rules is None:
+        if symbol_rules is None or symbol_rules.symbol != symbol:
             failures.append(f"{symbol}:RULES_UNAVAILABLE")
             continue
-        desired_notional = abs(target_weights[symbol]) * policy.strategy_equity
         try:
-            quantity = symbol_rules.floor_quantity(desired_notional / price)
+            with localcontext() as ctx:
+                ctx.rounding = ROUND_DOWN
+                desired_notional = (
+                    target_weights[symbol].copy_abs() * policy.strategy_equity
+                )
+                quantity = symbol_rules.floor_quantity(desired_notional / price)
             symbol_rules.validate_notional(quantity, price)
         except ValueError:
             failures.append(f"{symbol}:NOT_TRADABLE_AFTER_ROUNDING")
@@ -274,6 +290,12 @@ def _balance_by_reducing_overweight_side(
                 if abs(adjusted_net) >= abs(net):
                     continue
                 new_quantity = leg.quantity - rule.quantity_step * steps
+                try:
+                    if rule.floor_quantity(new_quantity) != new_quantity:
+                        continue
+                    rule.validate_notional(new_quantity, leg.price)
+                except ValueError:
+                    continue
                 candidates.append(
                     (
                         abs(adjusted_net),
@@ -324,6 +346,12 @@ def plan_basket_rebalance(
         key = (leg.symbol, leg.position_side)
         if key in desired:
             raise ValueError("target basket contains a duplicate position leg")
+        if (
+            not leg.quantity.is_finite()
+            or leg.quantity <= 0
+            or not isinstance(leg.position_side, PositionSide)
+        ):
+            raise BasketPreflightError("invalid target position")
         desired[key] = leg.quantity
 
     reductions: list[BasketAdjustment] = []
@@ -334,7 +362,12 @@ def plan_basket_rebalance(
     for symbol, side in keys:
         held = current.get((symbol, side), Decimal("0"))
         wanted = desired.get((symbol, side), Decimal("0"))
-        difference = wanted - held
+        try:
+            with localcontext() as ctx:
+                ctx.traps[Inexact] = True
+                difference = wanted - held
+        except Inexact as exc:
+            raise BasketPreflightError(f"{symbol}:INEXACT_INCREMENT") from exc
         if difference < 0:
             reductions.append(
                 BasketAdjustment(

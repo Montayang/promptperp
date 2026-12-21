@@ -173,8 +173,8 @@ class BinanceFuturesAdapter:
     ) -> Order:
         if not client_order_id:
             raise RequestRejected("client order id is required")
-        if quantity <= 0:
-            raise RequestRejected("order quantity must be positive")
+        if not quantity.is_finite() or quantity <= 0:
+            raise RequestRejected("order quantity must be finite and positive")
         self._runtime_config.require_account_mutation(
             "place futures market order",
             symbol=symbol,
@@ -211,60 +211,67 @@ class BinanceFuturesAdapter:
                     "exchange definitively rejected market order"
                 ) from exc
             raise RequestUnknown("market-order outcome is unknown") from exc
-        try:
-            order = self._order(response, "market order")
-        except ResponseShapeError:
-            data = self._mapping(self._response_data(response), "market order")
-            order_id = data.get("orderId", data.get("order_id"))
-            if data.get("status") != OrderStatus.FILLED.value or order_id in (
-                None,
-                "",
-            ):
-                raise
-            try:
-                order = self._confirm_filled_order(
-                    symbol,
-                    str(order_id),
-                    client_order_id,
-                    side,
-                    position_side,
-                    quantity,
-                )
-            except (RequestUnknown, ResponseShapeError) as refresh_exc:
-                raise RequestUnknown(
-                    "filled market-order execution details remain incomplete"
-                ) from refresh_exc
-        if order.status is OrderStatus.FILLED and (
-            order.executed_quantity <= 0 or order.average_price <= 0
-        ):
-            # Binance can acknowledge a RESULT market order as FILLED before the
-            # response body contains its final execution fields.  Never pass that
-            # transient shape to the durable state machine: reconcile the known
-            # order identity first, using a read that is safe to retry.
-            try:
-                order = self._confirm_filled_order(
-                    symbol,
-                    order.order_id,
-                    client_order_id,
-                    side,
-                    position_side,
-                    quantity,
-                )
-            except (RequestUnknown, ResponseShapeError) as exc:
-                raise RequestUnknown(
-                    "filled market-order execution details remain incomplete"
-                ) from exc
-            if order.status is OrderStatus.FILLED and (
-                order.executed_quantity <= 0 or order.average_price <= 0
-            ):
-                raise RequestUnknown(
-                    "filled market-order execution details remain incomplete"
-                )
+        data = self._mapping(self._response_data(response), "market order")
+        order_id = self._market_identity(
+            data, symbol, client_order_id, side, position_side, quantity
+        )
+        executed = self._decimal(
+            data.get("executedQty", data.get("executed_qty", 0)), "executed quantity"
+        )
+        if not 0 <= executed <= quantity:
+            raise RequestUnknown("market order reports impossible execution")
+        if data.get("status") == OrderStatus.FILLED.value:
+            average = self._decimal(
+                data.get("avgPrice", data.get("avg_price", 0)), "average price"
+            )
+            if average < 0:
+                raise RequestUnknown("market order reports invalid execution price")
+            if executed < quantity or average == 0:
+                try:
+                    return self._confirm_filled_order(
+                        symbol, order_id, client_order_id, side, position_side, quantity
+                    )
+                except RequestUnknown as exc:
+                    raise RequestUnknown(
+                        "filled market-order execution details remain incomplete"
+                    ) from exc
+        order = self._order(data, "market order")
         if order.status is OrderStatus.REJECTED:
+            if data.get("executedQty", data.get("executed_qty")) is None:
+                raise RequestUnknown("rejected response lacks execution evidence")
             if order.executed_quantity:
                 raise RequestUnknown("rejected response unexpectedly reports fills")
             raise RequestRejected("market order was rejected")
         return order
+
+    @classmethod
+    def _market_identity(
+        cls,
+        data: dict[str, Any],
+        symbol: str,
+        client_order_id: str,
+        side: OrderSide,
+        position_side: PositionSide,
+        quantity: Decimal,
+    ) -> str:
+        order_id = data.get("orderId", data.get("order_id"))
+        if (
+            type(order_id) not in (str, int)
+            or not str(order_id).strip()
+            or str(order_id) == "0"
+            or data.get("symbol") != symbol.upper()
+            or data.get("clientOrderId", data.get("client_order_id")) != client_order_id
+            or data.get("side") != side.value
+            or data.get("positionSide", data.get("position_side"))
+            != position_side.value
+            or cls._positive_decimal(
+                data.get("origQty", data.get("orig_qty", data.get("quantity"))),
+                "requested quantity",
+            )
+            != quantity
+        ):
+            raise RequestUnknown("market order identity mismatch")
+        return str(order_id)
 
     def _confirm_filled_order(
         self,
@@ -307,18 +314,10 @@ class BinanceFuturesAdapter:
                 continue
             data = self._mapping(self._response_data(response), "filled order query")
             if (
-                data.get("symbol") != symbol.upper()
-                or str(data.get("orderId", data.get("order_id"))) != order_id
-                or data.get("clientOrderId", data.get("client_order_id"))
-                != client_order_id
-                or data.get("side") != side.value
-                or data.get("positionSide", data.get("position_side"))
-                != position_side.value
-                or self._positive_decimal(
-                    data.get("origQty", data.get("orig_qty", data.get("quantity"))),
-                    "requested quantity",
+                self._market_identity(
+                    data, symbol, client_order_id, side, position_side, quantity
                 )
-                != quantity
+                != order_id
             ):
                 raise RequestUnknown("filled order confirmation identity mismatch")
             executed = self._decimal(
@@ -337,7 +336,7 @@ class BinanceFuturesAdapter:
                     "filled order confirmation contradicts acknowledgement"
                 )
             if data.get("status") == "FILLED" and executed == quantity and average > 0:
-                return self._order(response, "filled order query")
+                return self._order(data, "filled order query")
         raise RequestUnknown("filled market-order execution details remain incomplete")
 
     def get_order(
@@ -361,7 +360,16 @@ class BinanceFuturesAdapter:
             "order query",
             lambda: self._rest_api.query_order(symbol=symbol.upper(), **identifiers),
         )
-        return self._order(response, "order query")
+        order = self._order(response, "order query")
+        if (
+            order.symbol != symbol.upper()
+            or (order_id is not None and order.order_id != order_id)
+            or (
+                client_order_id is not None and order.client_order_id != client_order_id
+            )
+        ):
+            raise ResponseShapeError("order query returned a different identity")
+        return order
 
     def cancel_order(self, *, symbol: str, order_id: str) -> None:
         if not order_id:
@@ -381,7 +389,11 @@ class BinanceFuturesAdapter:
         except ValueError:
             status = OrderStatus.UNKNOWN
         order_id = data.get("orderId", data.get("order_id"))
-        if order_id in (None, ""):
+        if (
+            type(order_id) not in (str, int)
+            or not str(order_id).strip()
+            or str(order_id) == "0"
+        ):
             raise ResponseShapeError(f"{context} is missing order id")
         try:
             return Order(

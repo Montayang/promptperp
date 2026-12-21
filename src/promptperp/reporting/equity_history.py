@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from html import escape
@@ -31,7 +32,7 @@ class EquityHistory:
         self.schedule_hour = schedule_hour
         self.path, self.deployment_id = path, deployment_id
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS samples (deployment TEXT, minute TEXT, payload TEXT NOT NULL, PRIMARY KEY(deployment, minute))"
             )
@@ -93,7 +94,7 @@ class EquityHistory:
             "net": str(net),
             "position_count": position_count,
         }
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute(
                 "INSERT OR IGNORE INTO samples VALUES (?, ?, ?)",
                 (self.deployment_id, minute, json.dumps(payload)),
@@ -102,7 +103,7 @@ class EquityHistory:
     def samples(self, start: datetime, end: datetime) -> list[dict[str, str | int]]:
         if start.tzinfo is None or end.tzinfo is None or start > end:
             raise ValueError("report requires ordered timezone-aware bounds")
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             rows = db.execute(
                 "SELECT payload FROM samples WHERE deployment=? AND minute>=? AND minute<=? ORDER BY minute",
                 (
@@ -159,7 +160,7 @@ class EquityHistory:
         if local < due:
             return False
         day = local.date().isoformat()
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             if db.execute(
                 "SELECT 1 FROM deliveries WHERE deployment=? AND day=?",
                 (self.deployment_id, day),
@@ -171,7 +172,7 @@ class EquityHistory:
         ):
             return False
         # Claim before SMTP: a timeout is uncertain, never automatically duplicate.
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             claimed = db.execute(
                 "INSERT OR IGNORE INTO deliveries VALUES (?, ?, 'SENDING')",
                 (self.deployment_id, day),
@@ -181,13 +182,13 @@ class EquityHistory:
         try:
             notify("Strategy daily summary " + day, body)
         except Exception:
-            with self.connect() as db:
+            with closing(self.connect()) as db, db:
                 db.execute(
                     "UPDATE deliveries SET state='UNCERTAIN' WHERE deployment=? AND day=?",
                     (self.deployment_id, day),
                 )
             raise
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute(
                 "UPDATE deliveries SET state='SENT' WHERE deployment=? AND day=?",
                 (self.deployment_id, day),

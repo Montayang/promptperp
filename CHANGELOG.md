@@ -15,7 +15,14 @@ Semantic Versioning after the first tagged release.
   tests, and document exact downstream capital continuity in both languages.
 - Recognize numeric minimum-notional rejections, validate actual rebalance increases
   against required symbol rules, and cover serialized budget clocks with offline tests.
-
+- **Migration** — pass `rules` by keyword to `plan_basket_rebalance`. Reject mismatched
+  instruments, invalid leverage, non-finite amounts and rounding across trade limits.
+- Check order identities, fill progress and protection status. Correct short triggers,
+  recover proven interrupted closes and block settlement until cleanup is confirmed.
+- Bound trade and funding history reads. Reject late confirmation, repeated quarantined
+  events and conflicting replays. Close SQLite handles and verify durable posting evidence.
+- Harden source and distribution scans. Expand the offline recovery example and
+  retain regression coverage for mandatory Testnet acceptance.
 - Bounded, identity-checked read-only confirmation of incomplete FILLED acknowledgements.
 - Added opt-in exact post-fill convergence with stable refresh scope, durable request
   budget admission and restart-safe settlement holds, with synthetic regression tests.

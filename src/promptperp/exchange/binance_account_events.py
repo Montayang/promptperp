@@ -24,19 +24,19 @@ class BinanceAccountEventReader:
         self._rest_api = rest_api
 
     def list_trades(
-        self, *, symbol: str, start_ms: int, end_ms: int
+        self, *, symbol: str, start_ms: int, end_ms: int, max_reads: int = 31
     ) -> tuple[ExchangeTrade, ...]:
         normalized_symbol, rows = self._trade_rows(
-            symbol=symbol, start_ms=start_ms, end_ms=end_ms
+            symbol=symbol, start_ms=start_ms, end_ms=end_ms, max_reads=max_reads
         )
         trades = tuple(self._trade(item, normalized_symbol) for item in rows)
         return tuple(sorted(trades, key=lambda item: (item.occurred_at, item.trade_id)))
 
     def list_fills(
-        self, *, symbol: str, start_ms: int, end_ms: int
+        self, *, symbol: str, start_ms: int, end_ms: int, max_reads: int = 31
     ) -> tuple[FuturesTradeFill, ...]:
         normalized_symbol, rows = self._trade_rows(
-            symbol=symbol, start_ms=start_ms, end_ms=end_ms
+            symbol=symbol, start_ms=start_ms, end_ms=end_ms, max_reads=max_reads
         )
         fills = tuple(self._fill(item, normalized_symbol) for item in rows)
         return tuple(
@@ -47,96 +47,113 @@ class BinanceAccountEventReader:
         )
 
     def _trade_rows(
-        self, *, symbol: str, start_ms: int, end_ms: int
+        self, *, symbol: str, start_ms: int, end_ms: int, max_reads: int = 31
     ) -> tuple[str, tuple[dict[str, Any], ...]]:
         self._validate_window(start_ms, end_ms, maximum_days=7)
         normalized_symbol = symbol.upper()
-        first = self._rows(
-            self._read(
-                "account trade history",
-                lambda: self._rest_api.account_trade_list(
-                    symbol=normalized_symbol,
-                    start_time=start_ms,
-                    end_time=end_ms,
-                    limit=self.MAX_PAGE_SIZE,
-                ),
+        rows = self._history_rows(
+            start_ms=start_ms,
+            end_ms=end_ms,
+            max_reads=max_reads,
+            context="trade",
+            key_field="id",
+            read=lambda lower, upper: self._rest_api.account_trade_list(
+                symbol=normalized_symbol,
+                start_time=lower,
+                end_time=upper,
+                limit=self.MAX_PAGE_SIZE,
             ),
-            "account trade history",
         )
-        rows = [
-            item
-            for item in first
-            if start_ms <= self._required_int(item, "time", "trade") <= end_ms
-        ]
-        page = first
-        seen_ids = {self._required_text(item, "id", "trade") for item in rows}
-        while len(page) == self.MAX_PAGE_SIZE:
-            last_id = int(self._required_text(page[-1], "id", "trade"))
-            page = self._rows(
-                self._read(
-                    "account trade history continuation",
-                    lambda: self._rest_api.account_trade_list(
-                        symbol=normalized_symbol,
-                        from_id=last_id + 1,
-                        limit=self.MAX_PAGE_SIZE,
-                    ),
-                ),
-                "account trade history continuation",
-            )
-            if page and self._required_int(page[-1], "id", "trade") <= last_id:
-                raise ResponseShapeError("account trade pagination did not advance")
-            in_window = [
-                item
-                for item in page
-                if start_ms <= self._required_int(item, "time", "trade") <= end_ms
-            ]
-            for item in in_window:
-                trade_id = self._required_text(item, "id", "trade")
-                if trade_id not in seen_ids:
-                    rows.append(item)
-                    seen_ids.add(trade_id)
-            if not page or self._required_int(page[-1], "time", "trade") > end_ms:
-                break
-
-        return normalized_symbol, tuple(rows)
+        return normalized_symbol, rows
 
     def list_funding(
-        self, *, start_ms: int, end_ms: int
+        self, *, start_ms: int, end_ms: int, max_reads: int = 31
     ) -> tuple[ExchangeFunding, ...]:
         self._validate_window(start_ms, end_ms, maximum_days=90)
-        rows: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        page_number = 1
-        while True:
-            page = self._rows(
-                self._read(
-                    "funding income history",
-                    lambda: self._rest_api.get_income_history(
-                        income_type="FUNDING_FEE",
-                        start_time=start_ms,
-                        end_time=end_ms,
-                        page=page_number,
-                        limit=self.MAX_PAGE_SIZE,
-                    ),
-                ),
-                "funding income history",
-            )
-            page_ids = {self._required_text(item, "tranId", "funding") for item in page}
-            if page and page_ids <= seen_ids:
-                raise ResponseShapeError("funding pagination did not advance")
-            rows.extend(
-                item
-                for item in page
-                if self._required_text(item, "tranId", "funding") not in seen_ids
-            )
-            seen_ids.update(page_ids)
-            if len(page) < self.MAX_PAGE_SIZE:
-                break
-            page_number += 1
-        values = tuple(self._funding(item) for item in rows)
-        return tuple(
-            sorted(values, key=lambda item: (item.occurred_at, item.transaction_id))
+        rows = self._history_rows(
+            start_ms=start_ms,
+            end_ms=end_ms,
+            max_reads=max_reads,
+            context="funding",
+            key_field="tranId",
+            read=lambda lower, upper: self._rest_api.get_income_history(
+                income_type="FUNDING_FEE",
+                start_time=lower,
+                end_time=upper,
+                page=1,
+                limit=self.MAX_PAGE_SIZE,
+            ),
         )
+        return tuple(
+            sorted(
+                (self._funding(row) for row in rows),
+                key=lambda item: (item.occurred_at, item.transaction_id),
+            )
+        )
+
+    def _history_rows(
+        self,
+        *,
+        start_ms: int,
+        end_ms: int,
+        max_reads: int,
+        context: str,
+        key_field: str,
+        read: Callable[[int, int], Any],
+    ) -> tuple[dict[str, Any], ...]:
+        """Split saturated inclusive windows without assuming a cursor or sort order.
+
+        Callers must reserve the read budget before starting. Never expose a
+        partial window to a caller advancing a settlement checkpoint.
+        """
+        if type(max_reads) is not int or max_reads < 1:
+            raise ValueError("history read limit must be a positive integer")
+        pending = [(start_ms, end_ms)]
+        values: dict[str, dict[str, Any]] = {}
+        observed: dict[str, dict[str, Any]] = {}
+        while pending:
+            if max_reads < len(pending):
+                raise RequestUnknown(f"{context} history exceeds reserved read limit")
+            lower, upper = pending.pop()
+            max_reads -= 1
+            page = self._rows(
+                self._read(f"{context} history", lambda: read(lower, upper)), context
+            )
+            if len(page) > self.MAX_PAGE_SIZE:
+                raise ResponseShapeError(f"{context} response exceeds page size")
+            batch: dict[str, dict[str, Any]] = {}
+            for row in page:
+                if not lower <= self._required_int(row, "time", context) <= upper:
+                    raise ResponseShapeError(f"{context} row outside requested window")
+                key = self._required_text(row, key_field, context)
+                if key in batch or key in values:
+                    raise ResponseShapeError(f"duplicate {context} identity")
+                if observed.setdefault(key, dict(row)) != row:
+                    raise ResponseShapeError(f"{context} evidence changed during split")
+                batch[key] = dict(row)
+            if len(page) == self.MAX_PAGE_SIZE:
+                if lower == upper:
+                    raise ResponseShapeError(
+                        f"cannot prove complete {context} millisecond"
+                    )
+                mid = (lower + upper) // 2
+                pending.extend(((mid + 1, upper), (lower, mid)))
+                continue
+            values.update(batch)
+        if values != observed:
+            raise ResponseShapeError(f"{context} evidence disappeared during split")
+        return tuple(values.values())
+
+    @staticmethod
+    def _order_id(value: Any) -> str:
+        if (
+            type(value) not in (str, int)
+            or not str(value).isascii()
+            or not str(value).isdecimal()
+            or int(value) <= 0
+        ):
+            raise ResponseShapeError("invalid recovered order identity")
+        return str(value)
 
     def resolve_order(self, *, symbol: str, client_order_id: str) -> str | None:
         value = self._mapping(
@@ -152,9 +169,11 @@ class BinanceAccountEventReader:
             "order identity recovery",
         )
         order_id = value.get("orderId")
+        if value.get("symbol") != symbol.upper():
+            raise ResponseShapeError("recovered order symbol does not match")
         if value.get("clientOrderId") != client_order_id:
             raise ResponseShapeError("recovered order client identity does not match")
-        return None if order_id in (None, "") else str(order_id)
+        return self._order_id(order_id)
 
     def resolve_algo_order(
         self,
@@ -163,17 +182,25 @@ class BinanceAccountEventReader:
         client_order_id: str,
         algo_id: str | None,
     ) -> tuple[str | None, str | None]:
-        rows = self._rows(
-            self._read(
-                "algo order history",
-                lambda: self._rest_api.query_all_algo_orders(
-                    symbol=symbol.upper(),
-                    algo_id=None if algo_id is None else int(algo_id),
-                    limit=100,
+        if algo_id is not None:
+            if not algo_id.isascii() or not algo_id.isdecimal() or int(algo_id) <= 0:
+                raise ResponseShapeError("invalid stored algo identity")
+            response = self._read(
+                "algo order lookup",
+                lambda: self._rest_api.query_algo_order(algo_id=int(algo_id)),
+            )
+            rows = [self._mapping(self._response_data(response), "algo order")]
+        else:
+            rows = self._rows(
+                self._read(
+                    "algo order history",
+                    lambda: self._rest_api.query_all_algo_orders(
+                        symbol=symbol.upper(),
+                        limit=100,
+                    ),
                 ),
-            ),
-            "algo order history",
-        )
+                "algo order history",
+            )
         matches = [
             item
             for item in rows
@@ -182,13 +209,21 @@ class BinanceAccountEventReader:
         ]
         if len(matches) != 1:
             raise ResponseShapeError("algo order identity is missing or ambiguous")
+        if matches[0].get("symbol") != symbol.upper():
+            raise ResponseShapeError("recovered algo symbol does not match")
         resolved_algo_id = self._required_text(matches[0], "algoId", "algo order")
+        if (
+            not resolved_algo_id.isascii()
+            or not resolved_algo_id.isdecimal()
+            or int(resolved_algo_id) <= 0
+        ):
+            raise ResponseShapeError("invalid recovered algo identity")
         if algo_id is not None and resolved_algo_id != algo_id:
             raise ResponseShapeError("recovered algo identity does not match")
         actual = matches[0].get("actualOrderId")
-        if actual in (None, "", "0"):
+        if actual is None or (type(actual) in (str, int) and actual in ("", "0", 0)):
             return resolved_algo_id, None
-        return resolved_algo_id, str(actual)
+        return resolved_algo_id, self._order_id(actual)
 
     def account_equity(self) -> Decimal:
         value = self._mapping(
@@ -259,7 +294,12 @@ class BinanceAccountEventReader:
 
     @staticmethod
     def _validate_window(start_ms: int, end_ms: int, *, maximum_days: int) -> None:
-        if start_ms < 0 or end_ms < start_ms:
+        if (
+            type(start_ms) is not int
+            or type(end_ms) is not int
+            or start_ms < 0
+            or end_ms < start_ms
+        ):
             raise ValueError("event history window is invalid")
         if end_ms - start_ms > maximum_days * 24 * 60 * 60 * 1000:
             raise ValueError("event history window exceeds the endpoint limit")
@@ -293,7 +333,7 @@ class BinanceAccountEventReader:
     @staticmethod
     def _required_text(value: dict[str, Any], field: str, context: str) -> str:
         raw = value.get(field)
-        if raw in (None, ""):
+        if type(raw) not in (str, int) or not str(raw).strip():
             raise ResponseShapeError(f"{context} is missing {field}")
         return str(raw)
 

@@ -725,3 +725,100 @@ def test_foreign_or_incomplete_protection_trigger_is_blocking(tmp_path):
         coordinator.recover_protection_close(missing)
 
     assert coordinator.state_machine.snapshot.state is ExecutionState.PROTECTED
+
+
+def test_conflicting_recovery_cannot_bind_owner_or_regress_fill(tmp_path):
+    sink = RecordingOwnershipSink()
+    gateway = ProgressingGateway()
+    coordinator = ExecutionCoordinator(
+        state_machine=writer_machine(EventLedger(tmp_path / "events.jsonl")),
+        execution_gateway=gateway,
+        ownership_sink=sink,
+    )
+    intent = make_intent()
+    partial = coordinator.submit_entry(intent, approval(intent))
+    recorded = list(sink.events)
+    original = gateway.get_order(client_order_id=partial.entry_client_order_id)
+    for changed in (
+        replace(original, order_id="changed"),
+        replace(original, executed_quantity=Decimal("0.5")),
+        replace(original, client_order_id="foreign"),
+    ):
+        gateway.get_order = lambda **_: changed
+        with pytest.raises(ReconciliationFailed):
+            coordinator.recover_entry()
+        assert coordinator.state_machine.snapshot == partial
+        assert sink.events == recorded
+
+
+def test_duplicate_protection_identity_is_not_confirmation(tmp_path):
+    _, _, coordinator = filled_coordinator(tmp_path)
+    protection = ProtectionFake()
+    protection.get_protection_order_id = lambda **_: "same"
+    with pytest.raises(ProtectionFailed, match="distinct"):
+        coordinator.ensure_protection(protection)
+    assert coordinator.state_machine.snapshot.state is ExecutionState.PROTECTING
+
+
+def test_triggered_close_restart_checks_child_and_never_submits_or_reposts(
+    tmp_path, monkeypatch
+):
+    gateway = LifecycleGateway()
+    sink = RecordingOwnershipSink()
+    ledger, coordinator = protected_lifecycle(tmp_path, gateway, ownership_sink=sink)
+    state = coordinator.state_machine
+    client = state.snapshot.stop_client_order_id
+    order = close_order(
+        "child-client", status=OrderStatus.FILLED, executed="2", order_id="child"
+    )
+    protection = TriggeredProtectionFake(ProtectionClose(client, order))
+    original = state.transition
+
+    def stop_after_trigger(target, **kwargs):
+        if target is ExecutionState.CLOSED:
+            raise OSError("simulated process interruption")
+        return original(target, **kwargs)
+
+    monkeypatch.setattr(state, "transition", stop_after_trigger)
+    with pytest.raises(OSError):
+        coordinator.recover_protection_close(protection)
+    state.lease.release()
+    restarted = ExecutionCoordinator(
+        state_machine=writer_machine(ledger),
+        execution_gateway=gateway,
+        ownership_sink=sink,
+    )
+    with pytest.raises(ReconciliationFailed, match="protection recovery"):
+        restarted.recover_close()
+    foreign = TriggeredProtectionFake(
+        ProtectionClose(client, replace(order, order_id="different"))
+    )
+    with pytest.raises(ReconciliationFailed, match="changed"):
+        restarted.recover_protection_close(foreign)
+    closed = restarted.recover_protection_close(protection)
+    assert closed.state is ExecutionState.CLOSED
+    assert [x[0] for x in sink.events].count("trigger") == 1
+    assert gateway.close_place_calls == 0
+    with pytest.raises(ReconciliationFailed, match="cleanup"):
+        restarted.settle(
+            realized_pnl=Decimal(1), commission=Decimal(0), funding=Decimal(0)
+        )
+
+    def uncertain(**kwargs):
+        raise RequestUnknown("cleanup unknown")
+
+    protection.cancel_open_protection = uncertain
+    with pytest.raises(ReconciliationFailed, match="cleanup failed"):
+        restarted.cleanup_protection(protection)
+    assert restarted.state_machine.snapshot == closed
+    restarted.cleanup_protection(ProtectionFake())
+    assert (
+        restarted.settle(
+            realized_pnl=Decimal(1), commission=Decimal(0), funding=Decimal(0)
+        ).state
+        is ExecutionState.SETTLED
+    )
+    with pytest.raises(ReconciliationFailed):
+        restarted.settle(
+            realized_pnl=Decimal(1), commission=Decimal(0), funding=Decimal(0)
+        )

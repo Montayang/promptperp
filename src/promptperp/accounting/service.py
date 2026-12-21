@@ -9,6 +9,7 @@ from promptperp.accounting.allocation import issue_units, redeem_units
 from promptperp.accounting.attribution import require_owned_settlement
 from promptperp.accounting.errors import (
     AccountingValidationError,
+    LedgerIntegrityError,
     ReconciliationBlocked,
 )
 from promptperp.accounting.ledger import (
@@ -349,25 +350,10 @@ class InvestorAccountingService:
         require_owned_settlement(
             settlement, expected_strategy_id=str(pool["strategy_id"])
         )
-        event = SourceEvent(
-            event_id=settlement.event_id,
-            event_type="TRADING_SETTLEMENT",
-            occurred_at=settlement.occurred_at,
-            payload={
-                "strategy_id": settlement.strategy_id,
-                "run_id": settlement.run_id,
-                "intent_id": settlement.intent_id,
-                "order_id": settlement.order_id,
-                "trade_id": settlement.trade_id,
-                "realized_pnl": str(settlement.realized_pnl),
-                "commission": str(settlement.commission),
-                "funding": str(settlement.funding),
-                "asset": settlement.asset,
-            },
-        )
+        event = self._settlement_event(settlement)
         prior = self.store.event_result(event)
         if prior is not None:
-            return _d(prior["net_change"])
+            return self._confirmed_change(settlement, prior)
         transaction = settlement_transaction(
             pool_id=str(pool["pool_id"]), settlement=settlement
         )
@@ -385,8 +371,44 @@ class InvestorAccountingService:
             prior = self.store.event_result(event)
             if prior is None:
                 raise
-            return _d(prior["net_change"])
+            return self._confirmed_change(settlement, prior)
         return settlement.net_change
+
+    @staticmethod
+    def _settlement_event(settlement: TradingSettlement) -> SourceEvent:
+        return SourceEvent(
+            event_id=settlement.event_id,
+            event_type="TRADING_SETTLEMENT",
+            occurred_at=settlement.occurred_at,
+            payload={
+                "strategy_id": settlement.strategy_id,
+                "run_id": settlement.run_id,
+                "intent_id": settlement.intent_id,
+                "order_id": settlement.order_id,
+                "trade_id": settlement.trade_id,
+                "realized_pnl": str(settlement.realized_pnl),
+                "commission": str(settlement.commission),
+                "funding": str(settlement.funding),
+                "asset": settlement.asset,
+            },
+        )
+
+    @staticmethod
+    def _confirmed_change(
+        settlement: TradingSettlement, prior: Mapping[str, str]
+    ) -> Decimal:
+        if prior.get("net_change") != str(settlement.net_change):
+            raise LedgerIntegrityError("settlement result does not match source")
+        return settlement.net_change
+
+    def verify_settlement(self, settlement: TradingSettlement) -> None:
+        """Verify a previously posted source event without writing a new one."""
+        prior = self.store.event_result(self._settlement_event(settlement))
+        if prior is None:
+            raise LedgerIntegrityError(
+                "posted settlement has no committed source event"
+            )
+        self._confirmed_change(settlement, prior)
 
     def reconcile_and_value(
         self,
