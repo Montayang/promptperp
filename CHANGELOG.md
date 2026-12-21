@@ -13,6 +13,8 @@ Semantic Versioning after the first tagged release.
   non-positive money before external effects. Preserve valid legacy numeric callers.
 - Guard fractional settlement persistence and idempotent restart replay with synthetic
   tests, and document exact downstream capital continuity in both languages.
+- Recognize numeric minimum-notional rejections, validate actual rebalance increases
+  against required symbol rules, and cover serialized budget clocks with offline tests.
 
 - Bounded, identity-checked read-only confirmation of incomplete FILLED acknowledgements.
 - Added opt-in exact post-fill convergence with stable refresh scope, durable request
